@@ -588,13 +588,13 @@ def refresh_optionals_and_empties(self):
 
     except Exception as e:
         print(f"Timeline refresh failed: {e}")
-        if getattr(self, "process", None):
-            try:
-                self._terminate_process(self.process)
-                self.process = None
-            except Exception:
-                pass
-
+        # if getattr(self, "process", None):
+        #     try:
+        #         self._terminate_process(self.process)
+        #         self.process = None
+        #     except Exception:
+        #         pass
+        self.nav = None
 
 def rebuild_timeline_from_solver(self, old_timeline):
     # TODO: does always add twice the facets, does not work correctly for implied at beginning, shows plan ones as selected
