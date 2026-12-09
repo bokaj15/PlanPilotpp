@@ -3,6 +3,7 @@ import re
 import time
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Dict
 from ..persistence.models import FastDownwardRequest
 from ..utils.parsing import (
@@ -15,13 +16,10 @@ from fasb import wrappers_bindings as wb, interpreter_bindings as ib
 
 class PlanpilotService:
     def __init__(self):
-        #self.process = None
-        #self.output_buffer = []
-        #self.reader_thread = None
         self.nav = None
-        self.rout = []
+        self.route = []
         self.facets = []
-        self.lock = threading.Rlock()
+        self.lock = threading.RLock()
         self.horizon = 0
         self.timeline = None
 
@@ -29,6 +27,11 @@ class PlanpilotService:
         self.last_hash_value = None
         self.last_encoding = None
         self.last_abs_steps = None
+
+
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fasb")
+        # ask the workerthread which thread it is (needed in _on_nav_thread)
+        self.nav_thread = self.executor.submit(threading.current_thread).result()
 
     def run_planpilot_service(
         self, sas_file: str, horizon: int, encoding: str, abstract_time_steps: bool
@@ -64,61 +67,15 @@ class PlanpilotService:
             is_pddl_instance=False,
         )
 
-        #Kill old process if exists
-        #if self.process:
-        #   self._terminate_process(self.process)
-        #   self.process = None
-        #   self.output_buffer = []
-
-        # Start FASB subprocess
-        #fasb_binary = os.path.join(
-        #   current_directory,
-        #   "lib",
-        #   "planpilot",
-        #   "bin",
-        #   "fasb-x86_64-unknown-linux-gnu",
-        #   "fasb",
-        #)
-        #fasb_command = [
-        #   "stdbuf",
-        #   "-oL",
-        #   fasb_binary,
-        #   lp_file_path,
-        #   "-c",
-        #   f"horizon={horizon}",
-        #   "0",
-        #]
-
-        #with self.lock:
-        #   self.process = subprocess.Popen(
-        #       fasb_command,
-        #       stdin=subprocess.PIPE,
-        #       stdout=subprocess.PIPE,
-        #       stderr=subprocess.STDOUT,
-        #       text=True,
-        #       bufsize=1,
-        #   )
-        #   self.reader_thread = threading.Thread(target=self._read_stdout, daemon=True)
-        #   self.reader_thread.start()
-
-        #self.horizon = horizon
-
-        #self.last_sas_file_path = sas_file_path
-        #self.last_hash_value = hash_value
-        #self.last_encoding = encoding
-        #self.last_abs_steps = abstract_time_steps
-        self._start_navigator(lp_file_path, horizon)
+        self._on_nav_thread(self._start_navigator, lp_file_path, horizon)
 
         self.horizon = horizon
 
         self.last_sas_file_path = sas_file_path
         self.last_hash_value = hash_value
         self.last_encoding = encoding
-        self.last_abs_step = abstract_time_steps
-        return parse_facet_output(" ".join(self.facets), "?")
-        #self._wait_for_fasb_ready()
-        #output = self.send_command("?")
-        #return output
+        self.last_abs_steps = abstract_time_steps
+        return self.get_facets()
 
     def send_command(self, command: str, no_Output: bool = False) -> str:
         if not self.process:
@@ -165,6 +122,53 @@ class PlanpilotService:
                     f"Unexpected error communicating with FASB or parsing output: {e}"
                 )
 
+    def get_facets(self, timestep=None) -> List[Dict]:
+        facets = parse_facet_output(" ".join(self.facets), "?")
+        if timestep is None:
+            return facets
+        ergebnis = []
+        # get facets at a specific timestep
+        for f in facets:
+            if f["timestep"] == timestep:
+                ergebnis.append(f)
+        return ergebnis
+
+    def _activate_facet(self, atom):
+        # assigned only if fasb succeeds, so an error leaves the state unchanged
+        self.facets, self.route = ib.activate_facets(self.nav, self.route, [atom])
+
+    def activate_facet(self, facet_id, negative=False):
+        atom = self._make_atom(facet_id, negative)
+        self._on_nav_thread(self._activate_facet, atom)
+        return self.get_facets()
+
+    def _make_atom(self, facet_id, negative):
+        if negative:
+            atom = "~" + facet_id
+        else:
+            atom = facet_id
+        return atom
+
+    # deactivates a specific facet instead of undoing the last added facet
+    def deactivate_facet(self, facet_id, negative=False):
+        atom = self._make_atom(facet_id, negative)
+        self._on_nav_thread(self._deactivate_facet, atom)
+        return self.get_facets()
+
+    def _deactivate_facet(self, atom):
+        new_route = []
+        for a in self.route:
+            if a != atom:
+                new_route.append(a)
+
+        # assigned only if fasb succeeds, so an error leaves the state unchanged
+        self.facets = ib.compute_facets(self.nav, new_route, [])
+        self.route = new_route
+
+    def count_facets(self):
+        # fasb counts each facet as positive and negative
+        return 2*len(self.facets) 
+    
     def activate_best_plan(self, plan_file_path: str) -> Dict:
         # Resolve the request from DB
         request_data = FastDownwardRequest.query.filter_by(
@@ -446,74 +450,15 @@ class PlanpilotService:
             is_pddl_instance=False,
         )
 
-        # Kill old process if it exists
-        #if self.process:
-        #   self._terminate_process(self.process)
-        #   self.process = None
-        #   self.output_buffer = []
-
-        #fasb_binary = os.path.join(
-        #    current_directory,
-        #    "lib",
-        #    "planpilot",
-        #    "bin",
-        #   "fasb-x86_64-unknown-linux-gnu",
-        #    "fasb",
-        #)
-
-        #fasb_command = [
-        #    "stdbuf",
-        #    "-oL",
-        #    fasb_binary,
-        #    lp_file_path,
-        #    "-c",
-        #    f"horizon={self.horizon}",
-        #    "0",
-        #]
-
-        #with self.lock:
-        #    self.process = subprocess.Popen(
-        #        fasb_command,
-        #        stdin=subprocess.PIPE,
-        #        stdout=subprocess.PIPE,
-        #        stderr=subprocess.STDOUT,
-        #        text=True,
-        #        bufsize=1,
-        #    )
-        #    self.reader_thread = threading.Thread(target=self._read_stdout, daemon=True)
-        #    self.reader_thread.start()
-
-        #self._wait_for_fasb_ready()
-
-        #print("FASB restarted.")
-        #return self.process
         self._start_navigator(lp_file_path, self.horizon)
         print("FASB restarted.")
         return self.nav
 
     def stop_fasb(self):
-        #if self.process:
-        #    self.process.terminate()
-        #    self.process = None
-        self.nav = None
-        self.rout = []
-        self.facets = []
-    #def _read_stdout(self):
-    #   while self.process and self.process.stdout:
-    #       line = self.process.stdout.readline()
-    #       if not line:
-    #           break
-    #       self.output_buffer.append(line)
 
-    #def _wait_for_fasb_ready(self, timeout: float = 5.0) -> None:
-    #   start_time = time.time()
-    #   while time.time() - start_time < timeout:
-    #       with self.lock:
-    #           for line in self.output_buffer:
-    #               if "fasb v" in line:
-    #                   return
-    #       time.sleep(0.1)
-    #   raise TimeoutError("FASB did not become ready in time.")
+        self.nav = None
+        self.route = []
+        self.facets = []
 
     def _generate_lp_with_plasp(
         self,
@@ -568,21 +513,18 @@ class PlanpilotService:
         if result.returncode != 0:
             raise RuntimeError(f"plasp failed:\n{result.stderr}")
 
-    #def _terminate_process(self, proc: subprocess.Popen):
-    #   if proc.poll() is None:  # process is still running
-    #       try:
-    #           proc.terminate()
-    #           try:
-    #               proc.wait(timeout=5)  # wait for graceful exit
-    #           except subprocess.TimeoutExpired:
-    #               proc.kill()  # force kill if it doesn’t exit
-    #               proc.wait()
-    #       except Exception as e:
-    #           print(f"Failed to terminate process: {e}")
-
     def _start_navigator(self, lp_file_path: str, horizon: int) -> None:
         with open(lp_file_path, "r") as f:
             program = f.read()
         self.nav = wb.PyNavigator(program,["0", "-c", f"horizon={horizon}"])
         self.route = []
         self.facets = ib.compute_facets(self.nav, self.route, [])
+
+    # run fn on the single worker thread that owns the PyNavigator (-> is unsendable)
+    def _on_nav_thread(self, fn, *args, **kwargs):
+        # already on the worker thread: run directly, otherwise deadlock
+        if threading.current_thread() is self.nav_thread:
+            return fn(*args, **kwargs)
+        return self.executor.submit(fn, *args, **kwargs).result()
+
+    
